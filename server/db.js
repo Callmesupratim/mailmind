@@ -80,6 +80,32 @@ db.exec(`
   );
 `);
 
+// Gmail thread metadata cache — survives restarts so a relaunch doesn't refetch
+// every thread (each threads.get costs 10 of Gmail's 15,000 units/min/user).
+// history_id is the History API baseline that keeps the cached rows honest.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS gmail_meta (
+    account_id INTEGER NOT NULL,
+    thread_id  TEXT    NOT NULL,
+    data       TEXT    NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_id)
+  );
+  CREATE TABLE IF NOT EXISTS gmail_sync (
+    account_id INTEGER PRIMARY KEY,
+    history_id TEXT
+  );
+`);
+const stmtMetaAll   = db.prepare("SELECT thread_id, data FROM gmail_meta WHERE account_id = ? ORDER BY updated_at DESC LIMIT ?");
+const stmtMetaPut   = db.prepare("INSERT OR REPLACE INTO gmail_meta (account_id, thread_id, data, updated_at) VALUES (?, ?, ?, ?)");
+const stmtMetaDel   = db.prepare("DELETE FROM gmail_meta WHERE account_id = ? AND thread_id = ?");
+const stmtMetaClear = db.prepare("DELETE FROM gmail_meta WHERE account_id = ?");
+const stmtMetaTrim  = db.prepare(`DELETE FROM gmail_meta WHERE account_id = ? AND thread_id NOT IN
+  (SELECT thread_id FROM gmail_meta WHERE account_id = ? ORDER BY updated_at DESC LIMIT ?)`);
+const stmtSyncGet   = db.prepare("SELECT history_id FROM gmail_sync WHERE account_id = ?");
+const stmtSyncSet   = db.prepare("INSERT OR REPLACE INTO gmail_sync (account_id, history_id) VALUES (?, ?)");
+const stmtSyncDel   = db.prepare("DELETE FROM gmail_sync WHERE account_id = ?");
+
 // saved = the person came from an imported address book (file or Outlook).
 // Imported rows live under IMPORTED_ACCOUNT_ID (0, never a real account id),
 // so removing a mailbox doesn't take the user's address book with it.
@@ -312,6 +338,24 @@ function rowToAccount(row, withSecret = false) {
 }
 
 module.exports = {
+  // ── Gmail thread metadata cache ──
+  gmailMetaLoad(accountId, max) {
+    const threads = new Map();
+    // Oldest first, so Map insertion order matches the in-memory LRU-ish eviction.
+    for (const r of stmtMetaAll.all(accountId, max).reverse()) {
+      try { threads.set(r.thread_id, JSON.parse(r.data)); } catch {}
+    }
+    return { historyId: stmtSyncGet.get(accountId)?.history_id || null, threads };
+  },
+  gmailMetaPut: db.transaction((accountId, entries) => {
+    const now = Date.now();
+    for (const [id, data] of entries) stmtMetaPut.run(accountId, id, JSON.stringify(data), now);
+  }),
+  gmailMetaDelete: db.transaction((accountId, ids) => { for (const id of ids) stmtMetaDel.run(accountId, id); }),
+  gmailMetaClear(accountId) { stmtMetaClear.run(accountId); },
+  gmailMetaTrim(accountId, max) { stmtMetaTrim.run(accountId, accountId, max); },
+  gmailHistorySet(accountId, historyId) { stmtSyncSet.run(accountId, historyId ? String(historyId) : null); },
+
   // List accounts (no secrets) for the UI
   listAccounts() { return stmtList.all().map(r => rowToAccount(r)); },
 
@@ -363,6 +407,7 @@ module.exports = {
   removeAccount(id) {
     const wasActive = stmtGet.get(id)?.active;
     stmtDelete.run(id);
+    stmtMetaClear.run(id); stmtSyncDel.run(id);
     if (wasActive) { const next = stmtFirst.get(); if (next) stmtSetActive.run(next.id); }
   },
 

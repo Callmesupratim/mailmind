@@ -981,6 +981,7 @@ async function withAuth(req, res, next) {
       } catch (e) { console.error("Yahoo token refresh failed:", e.message); }
     } else if (acc.type === "gmail") {
       if (!acc.secret) return res.status(401).json({ error: "not_authenticated" });
+      if (gmailCooldownLeft(acc.id)) return gmailQuotaReply(res, acc.id);
       const oauth2 = makeOAuth2Client();
       oauth2.setCredentials(acc.secret);
       // Persist silently-refreshed access tokens back to the account.
@@ -1357,11 +1358,36 @@ const GMAIL_BATCH_SIZE = 25;              // 25 × 10 units ≈ Gmail's per-seco
 const GMAIL_META_CACHE_MAX = 3000;        // threads per account
 const _gmailMetaCache = new Map();        // accountId → { threads: Map(id → resource), historyId }
 
+// Once Gmail says "Quota exceeded" for a mailbox, every further call in the same
+// minute is refused too — and still counts. So stop asking for a while instead of
+// hammering: requests for that mailbox fail fast until the cooldown ends.
+const GMAIL_COOLDOWN_MS = 60_000;
+const _gmailCooldown = new Map();         // accountId → epoch ms when calls may resume
+const isGmailQuota = e => /quota|rate ?limit|ratelimitexceeded|too many requests/i.test(e?.message || "") || e?.code === 429 || e?.status === 429;
+function gmailNoteQuota(accountId) {
+  _gmailCooldown.set(accountId, Date.now() + GMAIL_COOLDOWN_MS);
+  console.warn("[gmail] quota hit for account " + accountId + " — pausing calls for " + GMAIL_COOLDOWN_MS / 1000 + "s");
+}
+function gmailCooldownLeft(accountId) {
+  const until = _gmailCooldown.get(accountId) || 0;
+  return until > Date.now() ? Math.ceil((until - Date.now()) / 1000) : 0;
+}
+function gmailQuotaReply(res, accountId) {
+  const s = gmailCooldownLeft(accountId) || 60;
+  return res.status(429).json({ rateLimited: true, retryAfter: s,
+    error: `Gmail is limiting requests for this mailbox — retrying automatically in ${s}s. Saved emails stay available.` });
+}
+
 // Bring an account's cache up to date; returns it. On any doubt (no baseline,
 // history expired, too many changes) the cache is emptied rather than trusted.
 async function gmailSyncCache(accountId, gmail) {
   let state = _gmailMetaCache.get(accountId);
-  if (!state) { state = { threads: new Map(), historyId: null }; _gmailMetaCache.set(accountId, state); }
+  if (!state) {
+    // Start from the copy saved on disk, so an app restart doesn't refetch everything.
+    try { state = store.gmailMetaLoad(accountId, GMAIL_META_CACHE_MAX); }
+    catch { state = { threads: new Map(), historyId: null }; }
+    _gmailMetaCache.set(accountId, state);
+  }
   if (state.historyId) {
     try {
       let pageToken, latest = state.historyId, pages = 0;
@@ -1375,16 +1401,21 @@ async function gmailSyncCache(accountId, gmail) {
         if (r.data.historyId) latest = r.data.historyId;
         pageToken = r.data.nextPageToken;
       } while (pageToken && ++pages < 5);
-      if (pageToken) state.threads.clear();             // too much churn — start clean
-      else changed.forEach(tid => state.threads.delete(tid));
+      if (pageToken) { state.threads.clear(); store.gmailMetaClear(accountId); }   // too much churn — start clean
+      else { changed.forEach(tid => state.threads.delete(tid)); if (changed.size) store.gmailMetaDelete(accountId, [...changed]); }
       state.historyId = latest;
+      store.gmailHistorySet(accountId, latest);
       return state;
-    } catch {
+    } catch (e) {
+      // Over quota: keep the cache — it's still the best copy we have.
+      if (isGmailQuota(e)) { gmailNoteQuota(accountId); throw e; }
       state.threads.clear();                            // 404 = history window expired
+      try { store.gmailMetaClear(accountId); } catch {}
     }
   }
   try { state.historyId = (await gmail.users.getProfile({ userId: "me" })).data.historyId || null; }
-  catch { state.historyId = null; }
+  catch (e) { if (isGmailQuota(e)) { gmailNoteQuota(accountId); throw e; } state.historyId = null; }
+  try { store.gmailHistorySet(accountId, state.historyId); } catch {}
   return state;
 }
 
@@ -1401,20 +1432,29 @@ async function gmailThreadsMeta(accountId, oauth2, gmail, ids, syncing, latestId
   });
   const need = ids.map((id, i) => out[i] ? -1 : i).filter(i => i >= 0);
   if (need.length) {
-    const fetched = await gmailFetchThreadsMeta(oauth2, gmail, need.map(i => ids[i]));
+    const fetched = await gmailFetchThreadsMeta(oauth2, gmail, need.map(i => ids[i]), accountId);
+    const toSave = [];
     need.forEach((i, k) => {
       out[i] = fetched[k];
       // Only cache when we hold a history baseline — otherwise nothing would
       // ever tell us this copy went stale.
-      if (fetched[k] && state.historyId) state.threads.set(ids[i], fetched[k]);
+      if (fetched[k] && state.historyId) { state.threads.delete(ids[i]); state.threads.set(ids[i], fetched[k]); toSave.push([ids[i], fetched[k]]); }
     });
     while (state.threads.size > GMAIL_META_CACHE_MAX) state.threads.delete(state.threads.keys().next().value);
+    if (toSave.length) {
+      try { store.gmailMetaPut(accountId, toSave); store.gmailMetaTrim(accountId, GMAIL_META_CACHE_MAX); }
+      catch (e) { console.error("[gmail] meta cache save failed:", e.message); }
+    }
+    // Some threads couldn't be fetched because Gmail is rate-limiting: fail the
+    // whole page so the app keeps its saved list instead of showing a partial one.
+    if (fetched.quotaHit && out.some(x => !x)) throw Object.assign(new Error("Quota exceeded (Gmail rate limit)"), { code: 429 });
   }
   return out;
 }
 
-async function gmailFetchThreadsMeta(oauth2, gmail, ids) {
+async function gmailFetchThreadsMeta(oauth2, gmail, ids, accountId) {
   const out = new Array(ids.length).fill(null);
+  let quotaHit = false;
   let token = null;
   try { token = (await oauth2.getAccessToken())?.token; } catch {}
   if (token) {
@@ -1433,29 +1473,39 @@ async function gmailFetchThreadsMeta(oauth2, gmail, ids) {
           headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/mixed; boundary=${boundary}` },
         });
         // A failed batch means the rest would fail too — leave it to the fallback.
-        if (!r.ok) break;
+        if (!r.ok) { if (r.status === 429) quotaHit = true; break; }
         const rb = (r.headers.get("content-type") || "").match(/boundary=("?)([^";]+)\1/i)?.[2];
         if (!rb) break;
         for (const part of (await r.text()).split("--" + rb)) {
           const idx = part.match(/Content-ID:\s*<response-t(\d+)>/i)?.[1];
-          if (idx === undefined || part.match(/HTTP\/1\.1\s+(\d{3})/)?.[1] !== "200") continue;
+          const st = part.match(/HTTP\/1\.1\s+(\d{3})/)?.[1];
+          if (st === "429" || (st === "403" && /rateLimit|quota/i.test(part))) quotaHit = true;
+          if (idx === undefined || st !== "200") continue;
           const js = part.indexOf("{");
           if (js < 0) continue;
           try { out[+idx] = JSON.parse(part.slice(js, part.lastIndexOf("}") + 1)); } catch {}
         }
       } catch { break; }
+      if (quotaHit) break;                 // the next batch would be refused too
     }
   }
   // A few at a time: Gmail also caps bursts (~250 units/s per user), and firing
   // every leftover at once is exactly what used to trip "Quota exceeded".
-  const missing = ids.map((_, i) => i).filter(i => !out[i]);
+  // Never retry one by one when Gmail has already said "too many" — each refused
+  // call still counts and only stretches the lockout.
+  const missing = quotaHit ? [] : ids.map((_, i) => i).filter(i => !out[i]);
   await Promise.all(Array.from({ length: Math.min(4, missing.length) }, async () => {
-    for (let i; (i = missing.shift()) !== undefined; ) {
+    for (let i; !quotaHit && (i = missing.shift()) !== undefined; ) {
       try {
         out[i] = (await gmail.users.threads.get({ userId: "me", id: ids[i], format: "metadata", metadataHeaders: GMAIL_META_HEADERS })).data;
-      } catch (e) { console.error("Thread fetch error:", ids[i], e.message); }
+      } catch (e) {
+        if (isGmailQuota(e)) { quotaHit = true; break; }
+        console.error("Thread fetch error:", ids[i], e.message);
+      }
     }
   }));
+  if (quotaHit && accountId != null) gmailNoteQuota(accountId);
+  out.quotaHit = quotaHit;
   return out;
 }
 
@@ -1643,9 +1693,10 @@ app.get("/api/emails", withAuth, async (req, res) => {
     res.json({ emails: out, nextPageToken });
   } catch (e) {
     console.error("List emails error:", e.message);
-    if (/quota|rate ?limit/i.test(e.message))
-      return res.status(429).json({ rateLimited: true,
-        error: "Gmail is limiting requests for this mailbox right now — wait a minute, then retry." });
+    if (isGmailQuota(e) && req.account?.type === "gmail") {
+      if (!gmailCooldownLeft(req.account.id)) gmailNoteQuota(req.account.id);
+      return gmailQuotaReply(res, req.account.id);
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -1749,6 +1800,10 @@ app.get("/api/emails/:threadId", withAuth, async (req, res) => {
     res.json(await gmailGetThread(req.gmail, req.params.threadId));
   } catch (e) {
     console.error("Get thread error:", e.message);
+    if (isGmailQuota(e) && req.account?.type === "gmail") {
+      if (!gmailCooldownLeft(req.account.id)) gmailNoteQuota(req.account.id);
+      return gmailQuotaReply(res, req.account.id);
+    }
     res.status(500).json({ error: e.message });
   }
 });

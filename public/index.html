@@ -135,6 +135,19 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
 .el-search:focus-within{border-color:var(--accent)}
 .el-search input{flex:1;background:none;border:none;outline:none;font-size:13px;color:var(--t1)}
 .el-search input::placeholder{color:var(--t3)}
+.el-search{position:relative}
+.ss-drop{position:absolute;left:-1px;right:-1px;top:calc(100% + 4px);z-index:60;background:var(--p1);border:1px solid var(--bc);border-radius:var(--radius-md);box-shadow:0 10px 28px rgba(0,0,0,.18);max-height:420px;overflow-y:auto;padding:4px 0}
+.ss-drop.hidden{display:none}
+.ss-sec{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--t3);padding:8px 12px 4px}
+.ss-item{display:flex;align-items:center;gap:10px;padding:7px 12px;cursor:pointer;font-size:13px;color:var(--t1)}
+.ss-item.on,.ss-item:hover{background:var(--p2)}
+.ss-ic{flex:none;width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--p2);color:var(--t2);font-size:12px;font-weight:600}
+.ss-main{flex:1;min-width:0}
+.ss-l1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.ss-l2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--t2);font-size:12px}
+.ss-dt{flex:none;font-size:11px;color:var(--t3)}
+.ss-item mark{background:none;color:var(--accent);font-weight:700}
+.ss-more{font-size:11px;color:var(--t3);padding:6px 12px}
 /* el-filters removed – using .el-qfilters below */
 .el-div{height:1px;background:var(--bc)}
 .el-scroll{flex:1;overflow-y:auto}
@@ -476,10 +489,10 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
 @keyframes spin{to{transform:rotate(360deg)}}
 
 /* ── Scrollbar ── */
-::-webkit-scrollbar{width:4px}
+::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:var(--bc);border-radius:2px}
-::-webkit-scrollbar-thumb:hover{background:var(--t3)}
+::-webkit-scrollbar-thumb{background:var(--t3);border-radius:6px;border:2px solid transparent;background-clip:padding-box;min-height:40px}
+::-webkit-scrollbar-thumb:hover{background:var(--t2);background-clip:padding-box}
 
 
 /* ── Resizable panel dividers ── */
@@ -863,7 +876,8 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
       </div>
       <div class="el-search">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="7" cy="7" r="5"/><path d="M11 11l3 3"/></svg>
-        <input type="text" id="search-input" placeholder="Search emails…">
+        <input type="text" id="search-input" placeholder="Search emails…" autocomplete="off">
+        <div class="ss-drop hidden" id="ss-drop" role="listbox"></div>
       </div>
       <div class="el-qfilters">
         <button class="el-qfilter on" data-qf="all">All</button>
@@ -2088,12 +2102,107 @@ document.querySelectorAll('.act-tab').forEach(btn => {
   };
 });
 
-// Search
-let searchTimer;
-$('search-input').oninput = e => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => { S.searchQ = e.target.value.trim(); loadEmails(); }, 400);
-};
+// Search — Gmail-style: typing shows suggestions (people + matching emails);
+// Enter (or "Search for …") runs the full search. Clearing the box restores the folder.
+const SearchSuggest = (() => {
+  const inp = $('search-input'), drop = $('ss-drop');
+  let timer = null, ctl = null, items = [], idx = -1, gen = 0;
+  const hl = (text, q) => {
+    const t = esc(text || ''); if (!q) return t;
+    const words = q.split(/\s+/).filter(w => w.length > 1).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    return words.length ? t.replace(new RegExp('(' + words.map(w => esc(w)).join('|') + ')', 'gi'), '<mark>$1</mark>') : t;
+  };
+  const matches = (e, q) => {
+    const hay = ((e.sender || '') + ' ' + (e.senderEmail || e.from || '') + ' ' + (e.subject || '') + ' ' + (e.snippet || '')).toLowerCase();
+    return q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
+  };
+  function hide() { drop.classList.add('hidden'); items = []; idx = -1; }
+  function render(q, people, emails, loading) {
+    items = [{ kind: 'search', q }];
+    let h = `<div class="ss-item" data-i="0"><span class="ss-ic">🔍</span><div class="ss-main"><div class="ss-l1">Search for “${esc(q)}”</div><div class="ss-l2">Press Enter to see all results</div></div></div>`;
+    if (people.length) {
+      h += '<div class="ss-sec">People</div>';
+      for (const p of people) {
+        items.push({ kind: 'person', p });
+        const nm = p.name || p.email;
+        h += `<div class="ss-item" data-i="${items.length - 1}"><span class="ss-ic">${esc((nm[0] || '?').toUpperCase())}</span><div class="ss-main"><div class="ss-l1">${hl(nm, q)}</div><div class="ss-l2">${hl(p.email, q)}</div></div></div>`;
+      }
+    }
+    if (emails.length) {
+      h += '<div class="ss-sec">Emails</div>';
+      for (const e of emails) {
+        items.push({ kind: 'email', e });
+        h += `<div class="ss-item" data-i="${items.length - 1}"><span class="ss-ic">✉</span><div class="ss-main"><div class="ss-l1">${hl(e.subject || '(no subject)', q)}</div><div class="ss-l2">${hl(e.sender || '', q)}${e.snippet ? ' — ' + hl(e.snippet.slice(0, 90), q) : ''}</div></div><span class="ss-dt">${esc(fmtDate(e.date))}</span></div>`;
+      }
+    }
+    if (loading) h += '<div class="ss-more">Searching mailbox…</div>';
+    else if (!emails.length && !people.length) h += '<div class="ss-more">No quick matches — press Enter to search everything</div>';
+    drop.innerHTML = h;
+    drop.classList.remove('hidden');
+    idx = Math.min(idx, items.length - 1);
+    mark();
+  }
+  function mark() {
+    drop.querySelectorAll('.ss-item').forEach(el => el.classList.toggle('on', +el.dataset.i === idx));
+    drop.querySelector('.ss-item.on')?.scrollIntoView({ block: 'nearest' });
+  }
+  async function suggest(q) {
+    const my = ++gen;
+    const local = (S.emails || []).filter(e => matches(e, q)).slice(0, 6);
+    let people = [];
+    render(q, people, local, q.length >= 2);
+    if (q.length < 2) return;
+    ctl?.abort(); ctl = new AbortController();
+    const acct = S.activeAcctId ? '&accountId=' + S.activeAcctId : '';
+    const [pr, er] = await Promise.allSettled([
+      fetch('/api/contacts?q=' + encodeURIComponent(q) + '&limit=3', { signal: ctl.signal }).then(r => r.json()),
+      fetch('/api/emails?q=' + encodeURIComponent(q) + '&maxResults=8' + acct, { signal: ctl.signal }).then(r => r.json()),
+    ]);
+    if (my !== gen || inp.value.trim() !== q) return;
+    people = (pr.value?.contacts || []).slice(0, 3);
+    const seen = new Set(local.map(e => e.id)), emails = [...local];
+    for (const e of (er.value?.emails || [])) {
+      if (seen.has(e.id)) continue; seen.add(e.id);
+      if (S.activeAcctId && !e._accountId) e._accountId = S.activeAcctId;
+      emails.push(e);
+    }
+    render(q, people, emails.slice(0, 10), false);
+  }
+  function runSearch(q) { hide(); S.searchQ = q; loadEmails(); }
+  async function choose(it) {
+    if (!it) return;
+    if (it.kind === 'search') return runSearch(inp.value.trim());
+    if (it.kind === 'person') { inp.value = 'from:' + it.p.email; return runSearch(inp.value); }
+    // An email: show the search results and open that conversation.
+    hide();
+    const q = inp.value.trim();
+    S.searchQ = q;
+    await loadEmails();
+    if (!S.emails.some(x => x.id === it.e.id)) { S.emails.unshift(it.e); renderList(); }
+    selectEmail(it.e.id);
+  }
+  inp.addEventListener('input', () => {
+    clearTimeout(timer);
+    const q = inp.value.trim();
+    if (!q) { hide(); ctl?.abort(); if (S.searchQ) { S.searchQ = ''; loadEmails(); } return; }
+    idx = -1;
+    timer = setTimeout(() => suggest(q), 250);
+  });
+  inp.addEventListener('keydown', ev => {
+    const open = !drop.classList.contains('hidden');
+    if (ev.key === 'ArrowDown' && open) { ev.preventDefault(); idx = Math.min(idx + 1, items.length - 1); mark(); }
+    else if (ev.key === 'ArrowUp' && open) { ev.preventDefault(); idx = Math.max(idx - 1, -1); mark(); }
+    else if (ev.key === 'Enter') { ev.preventDefault(); clearTimeout(timer); idx >= 0 && open ? choose(items[idx]) : (inp.value.trim() && runSearch(inp.value.trim())); }
+    else if (ev.key === 'Escape') { hide(); }
+  });
+  inp.addEventListener('focus', () => { const q = inp.value.trim(); if (q && q !== S.searchQ) suggest(q); });
+  drop.addEventListener('mousedown', ev => {
+    const el = ev.target.closest('.ss-item'); if (!el) return;
+    ev.preventDefault(); choose(items[+el.dataset.i]);
+  });
+  document.addEventListener('mousedown', ev => { if (!ev.target.closest('.el-search')) hide(); });
+  return { hide };
+})();
 
 function buildQ() {
   if (S.searchQ) return S.searchQ;
@@ -2570,7 +2679,7 @@ async function loadEmails(append=false, silent=false, _retry=0, { manual = false
       .then(r => r.json()).finally(() => clearTimeout(tid));
     // The user moved to another mailbox/folder while this was in flight.
     if (gen !== _listGen) return;
-    if (data.error) throw Object.assign(new Error(data.error), { rateLimited: !!data.rateLimited });
+    if (data.error) throw Object.assign(new Error(data.error), { rateLimited: !!data.rateLimited, retryAfter: data.retryAfter });
     // Tag every row with its mailbox, so opening, prefetching and every action
     // on it target that mailbox even after the user has switched away.
     if (acctId) (data.emails || []).forEach(e => { if (!e._accountId) e._accountId = acctId; });
@@ -2633,7 +2742,16 @@ async function loadEmails(append=false, silent=false, _retry=0, { manual = false
   } catch(e) {
     if (gen !== _listGen) return;
     const msg = e.name === 'AbortError' ? 'Request timed out — check your connection and retry' : e.message;
-    if (fromCache || manual) showToast('Couldn’t refresh — ' + (fromCache ? 'showing saved emails. ' : '') + msg, false);
+    // Rate limited: try again by itself once Gmail's pause is over (one pending retry per view).
+    if (e.rateLimited && !append) {
+      clearTimeout(window._rlRetryTimer);
+      const view = gen;
+      window._rlRetryTimer = setTimeout(() => { if (view === _listGen) loadEmails(false, !!(S.emails || []).length); },
+        ((e.retryAfter || 60) + 2) * 1000);
+    }
+    // Loading older emails failed: keep everything already on screen.
+    if (append) showToast('Couldn’t load older emails — ' + msg, false);
+    else if (fromCache || manual || (silent && (S.emails || []).length)) { if (!silent) showToast('Couldn’t refresh — ' + (fromCache ? 'showing saved emails. ' : '') + msg, false); }
     else if (!silent) $('email-list').innerHTML = `<div class="el-empty">⚠ ${esc(msg)}<br><button onclick="loadEmails()" style="margin-top:12px;padding:5px 14px;border-radius:6px;border:1px solid var(--bc);background:var(--p2);color:var(--t1);cursor:pointer;font-size:12px">Retry</button></div>`;
     // Network/abort errors during startup also warrant a silent retry — but not
     // a rate limit, where every retry spends more of the same quota.
