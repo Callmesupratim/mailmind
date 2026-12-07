@@ -2873,7 +2873,15 @@ async function loadEmails(append=false, silent=false, _retry=0, { manual = false
     S.pageCache[S.pageIdx] = S.emails;
     renderList();
     updateDigest();
-    if (!append) {
+    // Gmail is limiting requests: these rows came from the copy saved on this
+    // computer. Say so, and refresh by itself once Gmail allows calls again.
+    if (data.offline && !append) {
+      if (!silent) showToast('Gmail is limiting requests — showing saved emails. Refreshing in ' + (data.retryAfter || 60) + 's.', false);
+      clearTimeout(window._rlRetryTimer);
+      const view = gen;
+      window._rlRetryTimer = setTimeout(() => { if (view === _listGen) loadEmails(false, true); }, ((data.retryAfter || 60) + 2) * 1000);
+    }
+    if (!append && !data.offline) {
       listCacheSet(cacheKey, S.emails);
       prefetchTopUnread(S.emails);
     }

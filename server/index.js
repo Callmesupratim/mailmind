@@ -1001,7 +1001,10 @@ async function withAuth(req, res, next) {
     } else if (acc.type === "gmail") {
       _lastUserActivity = Date.now();       // background download waits while the app is in use
       if (!acc.secret) return res.status(401).json({ error: "not_authenticated" });
-      if (gmailCooldownLeft(acc.id)) return gmailQuotaReply(res, acc.id);
+      if (gmailCooldownLeft(acc.id)) {
+        if (req.method === "GET" && req.path === "/api/emails") req.gmailOffline = true;
+        else return gmailQuotaReply(res, acc.id);
+      }
       const oauth2 = makeOAuth2Client();
       oauth2.setCredentials(acc.secret);
       // Persist silently-refreshed access tokens back to the account.
@@ -1385,7 +1388,9 @@ const _gmailMetaCache = new Map();        // accountId → { threads: Map(id →
 const GMAIL_COOLDOWN_MS = 60_000;
 const _gmailCooldown = new Map();         // accountId → epoch ms when calls may resume
 const isGmailQuota = e => /quota|rate ?limit|ratelimitexceeded|too many requests/i.test(e?.message || "") || e?.code === 429 || e?.status === 429;
+const _gmailLastQuota = new Map();        // accountId → when Gmail last said "too many"
 function gmailNoteQuota(accountId) {
+  _gmailLastQuota.set(accountId, Date.now());
   _gmailCooldown.set(accountId, Date.now() + GMAIL_COOLDOWN_MS);
   console.warn("[gmail] quota hit for account " + accountId + " — pausing calls for " + GMAIL_COOLDOWN_MS / 1000 + "s");
 }
@@ -1613,6 +1618,8 @@ async function gmailBackfillTick() {
   try {
     for (const a of store.listAccounts()) {
       if (a.type !== "gmail" || gmailCooldownLeft(a.id)) continue;
+      // Gmail limited this mailbox recently — leave its allowance to the user for a while.
+      if (Date.now() - (_gmailLastQuota.get(a.id) || 0) < 10 * 60_000) continue;
       if (store.gmailBackfillGet(a.id).done) continue;
       if (store.gmailMetaCount(a.id) >= GMAIL_META_DB_MAX) continue;
       const acc = store.getAccount(a.id, true);
@@ -1726,6 +1733,113 @@ app.get("/api/emails/all", async (req, res) => {
   }
 });
 
+// Gmail thread resources → list rows (shared by the live list and the saved-copy list).
+function gmailMapThreads(req, threads, metas) {
+  return threads.map((t, i) => {
+    try {
+      if (!metas[i]) return null;
+      const msgs = metas[i].messages || [];
+      const firstMsg = msgs[0];
+      const lastMsg = msgs[msgs.length - 1] || firstMsg;
+      const hdr = (m, name) => (m?.payload?.headers || []).find(h => h.name.toLowerCase() === name.toLowerCase())?.value || "";
+      // If the user sent the last message, show the OTHER party (not yourself) as sender
+      const myEmail = (req.account.email || "").toLowerCase();
+      const lastFrom = hdr(lastMsg, "From").toLowerCase();
+      // Guard against blank myEmail: ''.includes('') is always true, which would mark
+      // every thread as sent-by-me and break the conversation-partner display.
+      const isSentByMe = !!myEmail && lastFrom.includes(myEmail);
+      // Find the most recent message NOT from the user to show as the conversation partner
+      const otherMsg = isSentByMe
+        ? [...msgs].reverse().find(m => !hdr(m, "From").toLowerCase().includes(myEmail)) || firstMsg
+        : lastMsg;
+      return {
+        id: t.id, messageId: lastMsg?.id,
+        subject: hdr(firstMsg, "Subject") || "(no subject)",
+        sender: hdr(otherMsg, "From"),  // always show conversation partner, not yourself
+        to: hdr(lastMsg, "To"),
+        cc: hdr(lastMsg, "Cc"),
+        date: hdr(lastMsg, "Date"),     // latest activity time (display only)
+        _sortTs: Number(lastMsg?.internalDate) || 0,  // Gmail epoch-ms — reliable sort key (not the spoofable Date header)
+        snippet: htmlToText(lastMsg?.snippet || ""),
+        count: msgs.length,             // number of messages in the conversation
+        unread: msgs.some(m => (m.labelIds || []).includes("UNREAD")),
+        starred: msgs.some(m => (m.labelIds || []).includes("STARRED")),
+        // Gmail's own priority signal — the IMPORTANT label (yellow arrow in Gmail)
+        importance: msgs.some(m => (m.labelIds || []).includes("IMPORTANT")) ? "high" : "normal",
+        categories: [],
+        // metadata format can't return MIME parts, so infer attachments from the
+        // top-level Content-Type — multipart/mixed is Gmail's marker for a real
+        // (non-inline) attachment. Best-effort hint; the reader shows the exact list.
+        hasAttachments: msgs.some(m => /multipart\/mixed/i.test(hdr(m, "Content-Type"))),
+        // Bulk-mail signal — List-Unsubscribe / Precedence: bulk mark automated/marketing
+        // mail far more reliably than keyword matching on subject/snippet.
+        isBulk: msgs.some(m => hdr(m, "List-Unsubscribe") || /bulk/i.test(hdr(m, "Precedence"))),
+        // Action-label signals (see actionRegex in the frontend):
+        // isSentByMe → the last message is ours, so the ball is in their court ("Pending").
+        isSentByMe,
+        // hasCalendar → a calendar invite part; Content-Type is already in metadataHeaders.
+        hasCalendar: msgs.some(m => /text\/calendar/i.test(hdr(m, "Content-Type"))),
+      };
+    } catch (threadErr) {
+      console.error("Thread parse error:", t.id, threadErr.message);
+      return null;
+    }
+  });
+}
+
+// Gmail is refusing calls: answer from the conversations saved on this computer
+// rather than leaving an empty screen. Handles folder views, before:, from: and
+// plain words; anything else (or an older page) returns null → the usual error.
+function gmailOfflineList(req) {
+  if (req.query.pageToken) return null;
+  const q = String(req.query.q || "in:inbox").trim();
+  const LABEL = { "in:inbox": "INBOX", "in:sent": "SENT", "is:starred": "STARRED", "is:unread": "UNREAD",
+    "in:drafts": "DRAFT", "in:draft": "DRAFT", "is:important": "IMPORTANT", "in:spam": "SPAM", "in:trash": "TRASH" };
+  const need = [], words = [], froms = [];
+  let before = 0, anywhere = false, archive = false;
+  for (const tok of q.match(/"[^"]*"|\S+/g) || []) {
+    const t = tok.toLowerCase();
+    if (LABEL[t]) need.push(LABEL[t]);
+    else if (t === "in:anywhere" || t === "-in:spam" || t === "-in:trash") anywhere = true;
+    else if (t === "in:archive") archive = true;
+    else if (/^before:\d{4}\/\d{1,2}\/\d{1,2}$/.test(t)) { const [y, m, d] = t.slice(7).split("/").map(Number); before = new Date(y, m - 1, d).getTime(); }
+    else if (t.startsWith("from:")) froms.push(t.slice(5).replace(/"/g, ""));
+    else if (/^-?[a-z_]+:/.test(t)) return null;            // an operator we can't answer offline
+    else words.push(t.replace(/"/g, ""));
+  }
+  const hdr = (m, n) => (m?.payload?.headers || []).find(h => h.name.toLowerCase() === n)?.value || "";
+  const hits = [];
+  for (const [id, th] of store.gmailMetaIter(req.account.id)) {
+    const msgs = th.messages || [];
+    if (!msgs.length) continue;
+    const labels = new Set(msgs.flatMap(m => m.labelIds || []));
+    if (!need.every(l => labels.has(l))) continue;
+    if (archive && (labels.has("INBOX") || labels.has("SENT") && !labels.has("INBOX") && msgs.every(m => (m.labelIds || []).includes("SENT")))) continue;
+    if (!need.includes("SPAM") && !need.includes("TRASH") && (labels.has("SPAM") || labels.has("TRASH")) &&
+        msgs.every(m => (m.labelIds || []).some(l => l === "SPAM" || l === "TRASH"))) continue;
+    const ts = Math.max(...msgs.map(m => Number(m.internalDate) || 0));
+    if (before && ts >= before) continue;
+    if (froms.length && !froms.every(f => msgs.some(m => hdr(m, "from").toLowerCase().includes(f)))) continue;
+    if (words.length) {
+      const hay = msgs.map(m => hdr(m, "subject") + " " + hdr(m, "from") + " " + hdr(m, "to") + " " + (m.snippet || "")).join(" ").toLowerCase();
+      if (!words.every(w => hay.includes(w))) continue;
+    }
+    hits.push({ id, ts, th });
+  }
+  if (!need.length && !anywhere && !archive && !words.length && !froms.length) return null;
+  hits.sort((x, y) => y.ts - x.ts);
+  const top = hits.slice(0, Math.min(parseInt(req.query.maxResults) || 50, 200));
+  return gmailMapThreads(req, top.map(h => ({ id: h.id })), top.map(h => h.th)).filter(Boolean);
+}
+function gmailOfflineReply(req, res) {
+  let emails = null;
+  try { emails = gmailOfflineList(req); } catch (e) { console.error("[gmail] offline list failed:", e.message); }
+  if (!emails) return gmailQuotaReply(res, req.account.id);
+  const s = gmailCooldownLeft(req.account.id) || 60;
+  try { enrichWithSenderStats(req.account.id, emails); } catch {}
+  res.json({ emails, nextPageToken: null, offline: true, retryAfter: s });
+}
+
 // ── Gmail routes ──────────────────────────────────────────────────────────────
 app.get("/api/emails", withAuth, async (req, res) => {
   try {
@@ -1740,6 +1854,7 @@ app.get("/api/emails", withAuth, async (req, res) => {
       return res.json(result);
     }
     // 50 per page: halves the cold-cache cost of a first load; scrolling pages on.
+    if (req.gmailOffline) return gmailOfflineReply(req, res);
     const { q = "in:inbox", maxResults = 50, pageToken } = req.query;
     const wantCount = Math.min(parseInt(maxResults) || 50, 200);
     // IMPORTANT: use messages.list, NOT threads.list. threads.list orders threads by their
@@ -1765,56 +1880,7 @@ app.get("/api/emails", withAuth, async (req, res) => {
 
     const metas = await gmailThreadsMeta(req.account.id, req.oauth2, req.gmail,
       threads.map(t => t.id), syncing, threads.map(t => t.latest));
-    const emails = threads.map((t, i) => {
-      try {
-        if (!metas[i]) return null;
-        const msgs = metas[i].messages || [];
-        const firstMsg = msgs[0];
-        const lastMsg = msgs[msgs.length - 1] || firstMsg;
-        const hdr = (m, name) => (m?.payload?.headers || []).find(h => h.name.toLowerCase() === name.toLowerCase())?.value || "";
-        // If the user sent the last message, show the OTHER party (not yourself) as sender
-        const myEmail = (req.account.email || "").toLowerCase();
-        const lastFrom = hdr(lastMsg, "From").toLowerCase();
-        // Guard against blank myEmail: ''.includes('') is always true, which would mark
-        // every thread as sent-by-me and break the conversation-partner display.
-        const isSentByMe = !!myEmail && lastFrom.includes(myEmail);
-        // Find the most recent message NOT from the user to show as the conversation partner
-        const otherMsg = isSentByMe
-          ? [...msgs].reverse().find(m => !hdr(m, "From").toLowerCase().includes(myEmail)) || firstMsg
-          : lastMsg;
-        return {
-          id: t.id, messageId: lastMsg?.id,
-          subject: hdr(firstMsg, "Subject") || "(no subject)",
-          sender: hdr(otherMsg, "From"),  // always show conversation partner, not yourself
-          to: hdr(lastMsg, "To"),
-          cc: hdr(lastMsg, "Cc"),
-          date: hdr(lastMsg, "Date"),     // latest activity time (display only)
-          _sortTs: Number(lastMsg?.internalDate) || 0,  // Gmail epoch-ms — reliable sort key (not the spoofable Date header)
-          snippet: htmlToText(lastMsg?.snippet || ""),
-          count: msgs.length,             // number of messages in the conversation
-          unread: msgs.some(m => (m.labelIds || []).includes("UNREAD")),
-          starred: msgs.some(m => (m.labelIds || []).includes("STARRED")),
-          // Gmail's own priority signal — the IMPORTANT label (yellow arrow in Gmail)
-          importance: msgs.some(m => (m.labelIds || []).includes("IMPORTANT")) ? "high" : "normal",
-          categories: [],
-          // metadata format can't return MIME parts, so infer attachments from the
-          // top-level Content-Type — multipart/mixed is Gmail's marker for a real
-          // (non-inline) attachment. Best-effort hint; the reader shows the exact list.
-          hasAttachments: msgs.some(m => /multipart\/mixed/i.test(hdr(m, "Content-Type"))),
-          // Bulk-mail signal — List-Unsubscribe / Precedence: bulk mark automated/marketing
-          // mail far more reliably than keyword matching on subject/snippet.
-          isBulk: msgs.some(m => hdr(m, "List-Unsubscribe") || /bulk/i.test(hdr(m, "Precedence"))),
-          // Action-label signals (see actionRegex in the frontend):
-          // isSentByMe → the last message is ours, so the ball is in their court ("Pending").
-          isSentByMe,
-          // hasCalendar → a calendar invite part; Content-Type is already in metadataHeaders.
-          hasCalendar: msgs.some(m => /text\/calendar/i.test(hdr(m, "Content-Type"))),
-        };
-      } catch (threadErr) {
-        console.error("Thread parse error:", t.id, threadErr.message);
-        return null;
-      }
-    });
+    const emails = gmailMapThreads(req, threads, metas);
     // Re-sort by Gmail internalDate desc (reliable epoch-ms; falls back to Date header parse).
     const out = emails.filter(Boolean).sort((a, b) =>
       (b._sortTs || Date.parse(b.date) || 0) - (a._sortTs || Date.parse(a.date) || 0));
@@ -1824,7 +1890,7 @@ app.get("/api/emails", withAuth, async (req, res) => {
     console.error("List emails error:", e.message);
     if (isGmailQuota(e) && req.account?.type === "gmail") {
       if (!gmailCooldownLeft(req.account.id)) gmailNoteQuota(req.account.id);
-      return gmailQuotaReply(res, req.account.id);
+      return gmailOfflineReply(req, res);
     }
     res.status(500).json({ error: e.message });
   }

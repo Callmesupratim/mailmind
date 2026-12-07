@@ -116,6 +116,7 @@ const stmtSyncDel   = db.prepare("DELETE FROM gmail_sync WHERE account_id = ?");
 const stmtMetaGet   = db.prepare("SELECT data FROM gmail_meta WHERE account_id = ? AND thread_id = ?");
 const stmtMetaHas   = db.prepare("SELECT 1 FROM gmail_meta WHERE account_id = ? AND thread_id = ?");
 const stmtMetaCount = db.prepare("SELECT COUNT(*) AS n FROM gmail_meta WHERE account_id = ?");
+const stmtMetaIter  = db.prepare("SELECT thread_id, data FROM gmail_meta WHERE account_id = ?");
 const stmtBfGet     = db.prepare("SELECT page_token, done, updated_at FROM gmail_backfill WHERE account_id = ?");
 const stmtBfSet     = db.prepare("INSERT OR REPLACE INTO gmail_backfill (account_id, page_token, done, updated_at) VALUES (?, ?, ?, ?)");
 const stmtBfDel     = db.prepare("DELETE FROM gmail_backfill WHERE account_id = ?");
@@ -379,6 +380,10 @@ module.exports = {
   },
   gmailMetaHas(accountId, threadId) { return !!stmtMetaHas.get(accountId, threadId); },
   gmailMetaCount(accountId) { return stmtMetaCount.get(accountId).n; },
+  // Every saved thread of an account (parsed one by one — the cache can be large).
+  *gmailMetaIter(accountId) {
+    for (const r of stmtMetaIter.iterate(accountId)) { try { yield [r.thread_id, JSON.parse(r.data)]; } catch {} }
+  },
   gmailBackfillGet(accountId) { return stmtBfGet.get(accountId) || { page_token: null, done: 0, updated_at: null }; },
   kvGet(k) { return stmtKvGet.get(k)?.v ?? null; },
   kvSet(k, v) { stmtKvSet.run(k, v == null ? null : String(v)); },
