@@ -95,6 +95,14 @@ db.exec(`
     account_id INTEGER PRIMARY KEY,
     history_id TEXT
   );
+  -- Background download of every conversation's details (see gmailBackfill in index.js).
+  CREATE TABLE IF NOT EXISTS gmail_backfill (
+    account_id INTEGER PRIMARY KEY,
+    page_token TEXT,
+    done       INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 `);
 const stmtMetaAll   = db.prepare("SELECT thread_id, data FROM gmail_meta WHERE account_id = ? ORDER BY updated_at DESC LIMIT ?");
 const stmtMetaPut   = db.prepare("INSERT OR REPLACE INTO gmail_meta (account_id, thread_id, data, updated_at) VALUES (?, ?, ?, ?)");
@@ -105,6 +113,14 @@ const stmtMetaTrim  = db.prepare(`DELETE FROM gmail_meta WHERE account_id = ? AN
 const stmtSyncGet   = db.prepare("SELECT history_id FROM gmail_sync WHERE account_id = ?");
 const stmtSyncSet   = db.prepare("INSERT OR REPLACE INTO gmail_sync (account_id, history_id) VALUES (?, ?)");
 const stmtSyncDel   = db.prepare("DELETE FROM gmail_sync WHERE account_id = ?");
+const stmtMetaGet   = db.prepare("SELECT data FROM gmail_meta WHERE account_id = ? AND thread_id = ?");
+const stmtMetaHas   = db.prepare("SELECT 1 FROM gmail_meta WHERE account_id = ? AND thread_id = ?");
+const stmtMetaCount = db.prepare("SELECT COUNT(*) AS n FROM gmail_meta WHERE account_id = ?");
+const stmtBfGet     = db.prepare("SELECT page_token, done, updated_at FROM gmail_backfill WHERE account_id = ?");
+const stmtBfSet     = db.prepare("INSERT OR REPLACE INTO gmail_backfill (account_id, page_token, done, updated_at) VALUES (?, ?, ?, ?)");
+const stmtBfDel     = db.prepare("DELETE FROM gmail_backfill WHERE account_id = ?");
+const stmtKvGet     = db.prepare("SELECT v FROM kv WHERE k = ?");
+const stmtKvSet     = db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)");
 
 // saved = the person came from an imported address book (file or Outlook).
 // Imported rows live under IMPORTED_ACCOUNT_ID (0, never a real account id),
@@ -352,8 +368,21 @@ module.exports = {
     for (const [id, data] of entries) stmtMetaPut.run(accountId, id, JSON.stringify(data), now);
   }),
   gmailMetaDelete: db.transaction((accountId, ids) => { for (const id of ids) stmtMetaDel.run(accountId, id); }),
-  gmailMetaClear(accountId) { stmtMetaClear.run(accountId); },
-  gmailMetaTrim(accountId, max) { stmtMetaTrim.run(accountId, accountId, max); },
+  // Clearing the cache also restarts the background download from the newest mail.
+  gmailMetaClear(accountId) { stmtMetaClear.run(accountId); stmtBfDel.run(accountId); },
+  // Trimming is an expensive query on a big cache — only run it when actually over.
+  gmailMetaTrim(accountId, max) { if (stmtMetaCount.get(accountId).n > max) stmtMetaTrim.run(accountId, accountId, max); },
+  gmailMetaGet(accountId, threadId) {
+    const r = stmtMetaGet.get(accountId, threadId);
+    if (!r) return null;
+    try { return JSON.parse(r.data); } catch { return null; }
+  },
+  gmailMetaHas(accountId, threadId) { return !!stmtMetaHas.get(accountId, threadId); },
+  gmailMetaCount(accountId) { return stmtMetaCount.get(accountId).n; },
+  gmailBackfillGet(accountId) { return stmtBfGet.get(accountId) || { page_token: null, done: 0, updated_at: null }; },
+  kvGet(k) { return stmtKvGet.get(k)?.v ?? null; },
+  kvSet(k, v) { stmtKvSet.run(k, v == null ? null : String(v)); },
+  gmailBackfillSet(accountId, pageToken, done) { stmtBfSet.run(accountId, pageToken || null, done ? 1 : 0, Date.now()); },
   gmailHistorySet(accountId, historyId) { stmtSyncSet.run(accountId, historyId ? String(historyId) : null); },
 
   // List accounts (no secrets) for the UI
@@ -407,7 +436,7 @@ module.exports = {
   removeAccount(id) {
     const wasActive = stmtGet.get(id)?.active;
     stmtDelete.run(id);
-    stmtMetaClear.run(id); stmtSyncDel.run(id);
+    stmtMetaClear.run(id); stmtSyncDel.run(id); stmtBfDel.run(id);
     if (wasActive) { const next = stmtFirst.get(); if (next) stmtSetActive.run(next.id); }
   },
 

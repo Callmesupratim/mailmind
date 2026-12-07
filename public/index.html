@@ -1662,6 +1662,21 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
           </div>
         </div>
 
+        <!-- Background download of every Gmail conversation -->
+        <div id="st-offline-section">
+          <div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--t3);padding:18px 0 6px;border-top:1px solid var(--bc);margin-top:4px">Offline Mail</div>
+          <div class="st-row" style="border-bottom:none">
+            <div class="st-info">
+              <div class="st-label">Download all Gmail in the background</div>
+              <div class="st-desc">While Mailmind is idle, every conversation's details are saved on this computer, so old pages, searches and Jump to date open instantly.</div>
+              <div class="st-desc" id="st-offline-status" style="margin-top:6px;white-space:pre-line"></div>
+            </div>
+            <div class="st-control">
+              <label class="st-toggle"><input type="checkbox" id="st-offline-toggle" checked><div class="st-toggle-track"></div><div class="st-toggle-thumb"></div></label>
+            </div>
+          </div>
+        </div>
+
         <!-- App update — only shown inside Electron desktop app -->
         <div id="st-update-section" style="display:none">
           <div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--t3);padding:18px 0 6px;border-top:1px solid var(--bc);margin-top:4px">App Update</div>
@@ -6757,5 +6772,42 @@ initAuth();
     Delete
   </div>
 </div>
+<script>
+// ── Settings → Offline Mail: progress of the background Gmail download ──
+(function () {
+  const sec = document.getElementById('st-offline-section');
+  const tog = document.getElementById('st-offline-toggle');
+  const out = document.getElementById('st-offline-status');
+  if (!sec || !tog || !out) return;
+  const n = x => Number(x).toLocaleString();
+  async function refresh() {
+    try {
+      const r = await fetch('/api/backfill/status');
+      if (!r.ok) return;
+      const st = await r.json();
+      tog.checked = !!st.enabled;
+      if (!st.accounts.length) { out.textContent = 'No Gmail mailboxes connected.'; return; }
+      out.textContent = st.accounts.map(a => {
+        let line = a.email + ': ' + n(a.saved);
+        if (a.done) return line + ' conversations saved — complete';
+        line += a.total ? ' of about ' + n(a.total) + ' conversations saved' : ' conversations saved';
+        if (!st.enabled) return line + ' (paused)';
+        return line + (a.lastStep && Date.now() - a.lastStep < 30000 ? ' — downloading…' : ' — waits until Mailmind is idle');
+      }).join('\n');
+    } catch {}
+  }
+  tog.onchange = async () => {
+    try { await fetch('/api/backfill/enabled', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: tog.checked }) }); } catch {}
+    refresh();
+  };
+  // Refresh while the Settings page is open.
+  let shown = false, ticks = 0;
+  setInterval(() => {
+    const vis = sec.offsetParent !== null;
+    if (vis && (!shown || ++ticks % 5 === 0)) refresh();   // at once when opened, then every 5 s
+    shown = vis;
+  }, 1000);
+})();
+</script>
 </body>
 </html>

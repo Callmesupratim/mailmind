@@ -980,6 +980,7 @@ async function withAuth(req, res, next) {
         req.account = { ...acc, secret: newSecret };
       } catch (e) { console.error("Yahoo token refresh failed:", e.message); }
     } else if (acc.type === "gmail") {
+      _lastUserActivity = Date.now();       // background download waits while the app is in use
       if (!acc.secret) return res.status(401).json({ error: "not_authenticated" });
       if (gmailCooldownLeft(acc.id)) return gmailQuotaReply(res, acc.id);
       const oauth2 = makeOAuth2Client();
@@ -1355,7 +1356,8 @@ app.post("/api/accounts/imap", async (req, res) => {
 // threads never seen before — are fetched again.
 const GMAIL_META_HEADERS = ["From", "To", "Cc", "Subject", "Date", "Content-Type", "List-Unsubscribe", "Precedence"];
 const GMAIL_BATCH_SIZE = 25;              // 25 × 10 units ≈ Gmail's per-second burst allowance
-const GMAIL_META_CACHE_MAX = 3000;        // threads per account
+const GMAIL_META_CACHE_MAX = 3000;        // threads per account kept in memory
+const GMAIL_META_DB_MAX = 100_000;        // threads per account kept on disk (background download fills it)
 const _gmailMetaCache = new Map();        // accountId → { threads: Map(id → resource), historyId }
 
 // Once Gmail says "Quota exceeded" for a mailbox, every further call in the same
@@ -1400,7 +1402,7 @@ async function gmailSyncCache(accountId, gmail) {
         }
         if (r.data.historyId) latest = r.data.historyId;
         pageToken = r.data.nextPageToken;
-      } while (pageToken && ++pages < 5);
+      } while (pageToken && ++pages < 40);
       if (pageToken) { state.threads.clear(); store.gmailMetaClear(accountId); }   // too much churn — start clean
       else { changed.forEach(tid => state.threads.delete(tid)); if (changed.size) store.gmailMetaDelete(accountId, [...changed]); }
       state.historyId = latest;
@@ -1427,7 +1429,13 @@ async function gmailThreadsMeta(accountId, oauth2, gmail, ids, syncing, latestId
   const out = new Array(ids.length).fill(null);
   const state = await (syncing || gmailSyncCache(accountId, gmail));
   ids.forEach((id, i) => {
-    const hit = state.threads.get(id);
+    let hit = state.threads.get(id);
+    // Not in memory: the saved copy on disk (filled by the background download)
+    // is just as current — history sync removes stale rows from both.
+    if (!hit && state.historyId) {
+      try { hit = store.gmailMetaGet(accountId, id); } catch {}
+      if (hit) state.threads.set(id, hit);
+    }
     if (hit && (!latestIds?.[i] || (hit.messages || []).some(m => m.id === latestIds[i]))) out[i] = hit;
   });
   const need = ids.map((id, i) => out[i] ? -1 : i).filter(i => i >= 0);
@@ -1438,11 +1446,11 @@ async function gmailThreadsMeta(accountId, oauth2, gmail, ids, syncing, latestId
       out[i] = fetched[k];
       // Only cache when we hold a history baseline — otherwise nothing would
       // ever tell us this copy went stale.
-      if (fetched[k] && state.historyId) { state.threads.delete(ids[i]); state.threads.set(ids[i], fetched[k]); toSave.push([ids[i], fetched[k]]); }
+      if (fetched[k] && state.historyId) { state.threads.delete(ids[i]); state.threads.set(ids[i], fetched[k]); toSave.push([ids[i], gmailSlimThread(fetched[k])]); }
     });
     while (state.threads.size > GMAIL_META_CACHE_MAX) state.threads.delete(state.threads.keys().next().value);
     if (toSave.length) {
-      try { store.gmailMetaPut(accountId, toSave); store.gmailMetaTrim(accountId, GMAIL_META_CACHE_MAX); }
+      try { store.gmailMetaPut(accountId, toSave); store.gmailMetaTrim(accountId, GMAIL_META_DB_MAX); }
       catch (e) { console.error("[gmail] meta cache save failed:", e.message); }
     }
     // Some threads couldn't be fetched because Gmail is rate-limiting: fail the
@@ -1508,6 +1516,108 @@ async function gmailFetchThreadsMeta(oauth2, gmail, ids, accountId) {
   out.quotaHit = quotaHit;
   return out;
 }
+
+// Only the fields the list needs — keeps the on-disk copy of a big mailbox small.
+function gmailSlimThread(t) {
+  return {
+    id: t.id, historyId: t.historyId,
+    messages: (t.messages || []).map(m => ({
+      id: m.id, threadId: m.threadId, labelIds: m.labelIds, snippet: m.snippet, internalDate: m.internalDate,
+      payload: { mimeType: m.payload?.mimeType, headers: m.payload?.headers || [] },
+    })),
+  };
+}
+
+// ── Background download of every Gmail conversation ──────────────────────────
+// While the app sits idle, walk the whole mailbox (newest → oldest) and save each
+// conversation's details to disk. Afterwards any page, search or "jump to date"
+// only costs Gmail one cheap list call — the details come from the saved copy.
+// Gentle on quota: one batch of 25 threads (~250 units) every 6 s ≈ 2,500 of the
+// 15,000 units/min Gmail allows, paused while the app is in use or rate-limited.
+const BF_IDLE_MS = 20_000;                 // wait this long after the last app request
+const BF_STEP_MS = 6_000;
+const BF_BATCH = 25;
+let _lastUserActivity = Date.now();
+let _bfBusy = false;
+const _bfQueue = new Map();                // accountId → { from: pageToken, next, ids: [] }
+const _bfTotal = new Map();                // accountId → threadsTotal from the profile
+const _bfLast  = new Map();                // accountId → last step time (status display)
+const gmailBackfillEnabled = () => store.kvGet("gmail_backfill_off") !== "1";
+
+function gmailClientFor(acc) {
+  const oauth2 = makeOAuth2Client();
+  oauth2.setCredentials(acc.secret);
+  oauth2.on("tokens", t => store.updateSecret(acc.id, { ...acc.secret, ...t }, acc.email));
+  return { oauth2, gmail: google.gmail({ version: "v1", auth: oauth2 }) };
+}
+
+async function gmailBackfillStep(acc) {
+  const { oauth2, gmail } = gmailClientFor(acc);
+  const state = await gmailSyncCache(acc.id, gmail);          // history baseline keeps saved rows honest
+  if (!state.historyId) return;
+  if (!_bfTotal.has(acc.id)) {
+    try { _bfTotal.set(acc.id, (await gmail.users.getProfile({ userId: "me" })).data.threadsTotal || 0); } catch {}
+  }
+  const bf = store.gmailBackfillGet(acc.id);
+  let q = _bfQueue.get(acc.id);
+  if (q && q.from !== (bf.page_token || null)) q = null;      // cache was reset meanwhile — start over
+  // Find the next ids that aren't saved yet (a few list pages at most per step)
+  for (let pages = 0; (!q || !q.ids.length) && pages < 4; pages++) {
+    if (q) {                                                   // finished this page — move on
+      store.gmailBackfillSet(acc.id, q.next, !q.next);
+      if (!q.next) { _bfQueue.delete(acc.id); console.log("[backfill] account " + acc.id + ": every conversation saved"); return; }
+    }
+    const from = q ? q.next : (bf.page_token || null);
+    const r = await gmail.users.messages.list({ userId: "me", maxResults: 500, ...(from ? { pageToken: from } : {}) });
+    const seen = new Set(), ids = [];
+    for (const m of r.data.messages || []) {
+      if (seen.has(m.threadId)) continue;
+      seen.add(m.threadId);
+      if (!state.threads.has(m.threadId) && !store.gmailMetaHas(acc.id, m.threadId)) ids.push(m.threadId);
+    }
+    q = { from, next: r.data.nextPageToken || null, ids };
+    _bfQueue.set(acc.id, q);
+  }
+  if (!q.ids.length) return;
+  const batch = q.ids.splice(0, BF_BATCH);
+  const fetched = await gmailFetchThreadsMeta(oauth2, gmail, batch, acc.id);
+  const toSave = [];
+  batch.forEach((id, k) => { if (fetched[k]) toSave.push([id, gmailSlimThread(fetched[k])]); });
+  if (fetched.quotaHit) q.ids.unshift(...batch.filter((_, k) => !fetched[k]));   // try those again later
+  if (toSave.length) store.gmailMetaPut(acc.id, toSave);
+  _bfLast.set(acc.id, Date.now());
+}
+
+async function gmailBackfillTick() {
+  if (_bfBusy || !gmailBackfillEnabled() || Date.now() - _lastUserActivity < BF_IDLE_MS) return;
+  _bfBusy = true;
+  try {
+    for (const a of store.listAccounts()) {
+      if (a.type !== "gmail" || gmailCooldownLeft(a.id)) continue;
+      if (store.gmailBackfillGet(a.id).done) continue;
+      if (store.gmailMetaCount(a.id) >= GMAIL_META_DB_MAX) continue;
+      const acc = store.getAccount(a.id, true);
+      if (!acc?.secret) continue;
+      try { await gmailBackfillStep(acc); }
+      catch (e) { if (isGmailQuota(e)) { if (!gmailCooldownLeft(a.id)) gmailNoteQuota(a.id); } else console.error("[backfill] account " + a.id + ":", e.message); }
+      break;                                                   // one mailbox per step
+    }
+  } finally { _bfBusy = false; }
+}
+setInterval(() => { gmailBackfillTick().catch(() => {}); }, BF_STEP_MS).unref?.();
+
+app.get("/api/backfill/status", (req, res) => {
+  const accounts = store.listAccounts().filter(a => a.type === "gmail").map(a => {
+    const bf = store.gmailBackfillGet(a.id);
+    return { id: a.id, email: a.email, saved: store.gmailMetaCount(a.id), total: _bfTotal.get(a.id) || null,
+             done: !!bf.done, lastStep: _bfLast.get(a.id) || null };
+  });
+  res.json({ enabled: gmailBackfillEnabled(), accounts });
+});
+app.post("/api/backfill/enabled", (req, res) => {
+  store.kvSet("gmail_backfill_off", req.body?.enabled ? "0" : "1");
+  res.json({ enabled: gmailBackfillEnabled() });
+});
 
 // ── All Mail — fetch inbox from every connected account and merge ─────────────
 app.get("/api/emails/all", async (req, res) => {
