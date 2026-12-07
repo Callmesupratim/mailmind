@@ -159,6 +159,10 @@ module.exports = {
   // ── List a page of emails ───────────────────────────────────────────────────
   async list(token, selfEmail, { q = "in:inbox", pageToken } = {}) {
     let folder = "inbox", filter = null, search = null;
+    // "before:YYYY/MM/DD" (Jump to date): strip it, then apply as a date bound below.
+    const bm = q.match(/\bbefore:(\d{4})\/(\d{1,2})\/(\d{1,2})/i);
+    const beforeIso = bm ? new Date(Date.UTC(+bm[1], +bm[2] - 1, +bm[3])).toISOString() : null;
+    if (bm) q = q.replace(bm[0], " ").replace(/\s+/g, " ").trim() || "in:inbox";
 
     // Folder switching (must be done before filter/search detection)
     if      (/in:sent/i.test(q))    folder = "sentitems";
@@ -178,8 +182,16 @@ module.exports = {
     else if (q && !/^in:/i.test(q))
       search = q;   // free-text search (not a folder directive)
 
+    let dateOrder = false;
+    if (beforeIso) {
+      if (search) search += ` received<${beforeIso.slice(0, 10)}`;            // KQL date bound
+      else if (filter) filter = `(${filter}) and receivedDateTime lt ${beforeIso}`;
+      else { filter = `receivedDateTime lt ${beforeIso}`; dateOrder = true; }
+    }
     const skip = parseInt(pageToken) || 0;
-    const path = buildListPath(folder, skip, filter, search);
+    let path = buildListPath(folder, skip, filter, search);
+    // Filtering and ordering on the same property is allowed — newest first.
+    if (dateOrder) path += "&$orderby=receivedDateTime%20desc";
     const headers = search ? { "ConsistencyLevel": "eventual" } : undefined;
 
     console.log("Graph list →", path);

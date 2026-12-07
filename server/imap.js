@@ -218,7 +218,15 @@ function folderFromQuery(q, folders) {
 }
 
 // ── IMAP search criteria from query (folder directives already handled above) ─
+// "before:YYYY/MM/DD" (Jump to date) narrows any other criteria to older mail.
 function searchFromQuery(q, selfEmail) {
+  const bm = q.match(/\bbefore:(\d{4})\/(\d{1,2})\/(\d{1,2})/i);
+  if (!bm) return searchFromQueryBase(q, selfEmail);
+  const rest = q.replace(bm[0], " ").replace(/\s+/g, " ").trim() || "in:inbox";
+  const base = searchFromQueryBase(rest, selfEmail);
+  return { ...base, before: new Date(Date.UTC(+bm[1], +bm[2] - 1, +bm[3])) };
+}
+function searchFromQueryBase(q, selfEmail) {
   if (/is:unread/i.test(q))               return { seen: false };
   if (/is:starred/i.test(q))              return { flagged: true };
   if (/cc:me/i.test(q) && selfEmail)      return { cc: selfEmail };

@@ -166,6 +166,13 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
 .el-pagefoot button{padding:5px 14px;border-radius:6px;border:1px solid var(--bc);background:var(--p1);color:var(--t1);cursor:pointer;font-size:12px}
 .el-pagefoot button:disabled{opacity:.4;cursor:default}
 .el-pager + .el-refresh{margin-left:4px}
+.pg-datewrap{position:relative;margin-left:auto;display:flex}
+.pg-datewrap + .el-pager{margin-left:0}
+.pg-datewrap ~ .el-refresh{margin-left:4px}
+#pg-date-input{position:absolute;left:0;top:100%;width:1px;height:1px;opacity:0;border:0;padding:0;pointer-events:none}
+.pg-datechip{margin-left:8px;font-size:11px;padding:2px 8px;border-radius:99px;background:var(--p2);color:var(--t1);cursor:pointer;white-space:nowrap;border:1px solid var(--bc)}
+.pg-datechip:hover{border-color:var(--accent)}
+.pg-datechip.hidden{display:none}
 
 /* ── Email Row ── */
 .er{display:flex;align-items:flex-start;gap:9px;padding:11px 12px;border-bottom:1px solid var(--p1);cursor:pointer;transition:background 80ms;position:relative;border-left:3px solid transparent}
@@ -880,6 +887,13 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
       <div class="el-title">
         <span id="el-title">Inbox</span>
         <span class="el-cnt hidden" id="el-cnt"></span>
+        <span class="pg-datechip hidden" id="pg-datechip" title="Showing mail up to this date — click to clear"></span>
+        <div class="pg-datewrap">
+          <button class="pg-btn" id="pg-date" title="Jump to date" aria-label="Jump to date">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="2" y="3" width="12" height="11" rx="2"/><path d="M2 6.5h12M5.5 1.5v3M10.5 1.5v3"/></svg>
+          </button>
+          <input type="date" id="pg-date-input" tabindex="-1" aria-hidden="true">
+        </div>
         <div class="el-pager hidden" id="el-pager">
           <span class="pg-range" id="pg-range"></span>
           <button class="pg-btn" id="pg-prev" title="Newer" aria-label="Newer">&#8249;</button>
@@ -1857,6 +1871,9 @@ function fmtDate(iso) {
     return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
   if (now - d < 7*86400000)
     return d.toLocaleDateString([], {weekday:'short'});
+  // Earlier years carry the year too, so 2021 mail can't pass for this year's.
+  if (d.getFullYear() !== now.getFullYear())
+    return d.toLocaleDateString([], {month:'short', day:'numeric', year:'numeric'});
   return d.toLocaleDateString([], {month:'short', day:'numeric'});
 }
 
@@ -2240,6 +2257,9 @@ const SearchSuggest = (() => {
 })();
 
 function buildQ() {
+  return baseQ() + (S.beforeDate ? ' before:' + S.beforeDate : '');
+}
+function baseQ() {
   if (S.searchQ) return S.searchQ;
   if (S.qfilter === 'starred') return 'is:starred';
   if (S.qfilter === 'unread') return 'is:unread';
@@ -2703,6 +2723,26 @@ async function goPage(delta) {
   renderPager();
 }
 $('pg-prev').onclick = () => goPage(-1);
+// ── Jump to date: list the mail on/before a chosen day (Gmail before: is exclusive) ──
+S.beforeDate = '';
+function setBeforeDate(iso) {          // iso = 'YYYY-MM-DD' or ''
+  if (iso) {
+    const d = new Date(iso + 'T00:00:00');
+    d.setDate(d.getDate() + 1);        // include the chosen day itself
+    S.beforeDate = d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+    $('pg-datechip').textContent = 'Up to ' + new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) + '  ✕';
+  } else S.beforeDate = '';
+  $('pg-datechip').classList.toggle('hidden', !S.beforeDate);
+  $('pg-date-input').value = iso || '';
+  loadEmails();
+}
+$('pg-date').onclick = () => {
+  const inp = $('pg-date-input');
+  inp.max = new Date().toISOString().slice(0, 10);
+  try { inp.showPicker(); } catch { inp.focus(); inp.click(); }
+};
+$('pg-date-input').onchange = e => { if (e.target.value) setBeforeDate(e.target.value); };
+$('pg-datechip').onclick = () => setBeforeDate('');
 $('pg-next').onclick = () => goPage(1);
 
 let _listGen = 0;
