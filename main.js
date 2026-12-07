@@ -697,7 +697,61 @@ app.whenReady().then(async () => {
       });
       autoUpdater.on('error',               (e)  => sendUpdateStatus('error',      'Update error: ' + (e.message || String(e))));
 
+      // ── Pause updates + install a specific (older) version ──
+      // Pinning works by pointing the updater at one release's own latest.yml (a
+      // generic feed), so the download is still checksum-verified and installs
+      // through the normal Restart & Install path.
+      const REPO = 'Callmesupratim/mailmind';
+      const prefsPath = path.join(userData, 'update-settings.json');
+      let updatePrefs = { paused: false };
+      try { updatePrefs = { ...updatePrefs, ...JSON.parse(fs.readFileSync(prefsPath, 'utf8')) }; } catch {}
+      const savePrefs = () => { try { fs.writeFileSync(prefsPath, JSON.stringify(updatePrefs)); } catch {} };
+      const useLatestFeed = () => {
+        autoUpdater.allowDowngrade = false;
+        autoUpdater.setFeedURL({ provider: 'github', owner: 'Callmesupratim', repo: 'mailmind' });
+      };
+      let releaseCache = null;
+      async function listReleases() {
+        if (releaseCache && Date.now() - releaseCache.at < 10 * 60 * 1000) return releaseCache.list;
+        const r = await fetch('https://api.github.com/repos/' + REPO + '/releases?per_page=30',
+          { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Mailmind-Updater' }, signal: AbortSignal.timeout(15000) });
+        if (!r.ok) throw new Error('GitHub answered ' + r.status);
+        const list = (await r.json())
+          .filter(x => !x.draft && !x.prerelease && /^v\d+\.\d+\.\d+$/.test(x.tag_name)
+            && (x.assets || []).some(a => a.name === 'latest.yml') && (x.assets || []).some(a => /\.exe$/i.test(a.name)))
+          .map(x => ({ version: x.tag_name.slice(1), date: x.published_at, notes: (x.body || '').slice(0, 600) }));
+        releaseCache = { at: Date.now(), list };
+        return list;
+      }
+      ipcMain.handle('get-update-prefs', () => ({ ...updatePrefs, current: app.getVersion() }));
+      ipcMain.handle('set-update-paused', (_, paused) => {
+        updatePrefs.paused = !!paused; savePrefs();
+        log('automatic updates ' + (paused ? 'paused' : 'resumed'));
+        if (!paused) { useLatestFeed(); autoUpdater.checkForUpdates().catch(e => log('auto-update check: ' + e.message)); }
+        return updatePrefs;
+      });
+      ipcMain.handle('list-versions', async () => {
+        try { return { versions: await listReleases(), current: app.getVersion() }; }
+        catch (e) { return { error: 'Couldn’t load the version list — ' + e.message }; }
+      });
+      ipcMain.handle('install-version', async (_, version) => {
+        version = String(version || '');
+        const known = (await listReleases().catch(() => [])).some(v => v.version === version);
+        if (!/^\d+\.\d+\.\d+$/.test(version) || !known) return { error: 'Unknown version ' + version };
+        if (version === app.getVersion()) return { error: 'You are already on v' + version };
+        // Stay on the chosen version: without this the next background check would
+        // simply update back to the newest release.
+        updatePrefs.paused = true; savePrefs();
+        log('installing chosen version v' + version);
+        autoUpdater.allowDowngrade = true;
+        autoUpdater.setFeedURL({ provider: 'generic', url: 'https://github.com/' + REPO + '/releases/download/v' + version });
+        autoUpdater.checkForUpdates().catch(e => sendUpdateStatus('error', e.message));
+        return { ok: true, paused: true };
+      });
+
       ipcMain.handle('check-for-updates', () => {
+        // A manual check always means "the newest release", even after a rollback.
+        useLatestFeed();
         autoUpdater.checkForUpdates().catch(e => sendUpdateStatus('error', e.message));
       });
       ipcMain.on('install-update', () => {
@@ -711,9 +765,12 @@ app.whenReady().then(async () => {
 
       // Silent background check on launch, then every 4 hours — the app can sit in the
       // tray for days, and a launch-only check would never see a new release.
-      autoUpdater.checkForUpdates().catch(e => log('auto-update check: ' + e.message));
+      if (updatePrefs.paused) log('automatic updates are paused');
+      else autoUpdater.checkForUpdates().catch(e => log('auto-update check: ' + e.message));
       setInterval(() => {
         if (lastUpdateStatus?.status === 'downloaded') return;   // already have it — nothing to fetch
+        if (updatePrefs.paused) return;
+        useLatestFeed();
         autoUpdater.checkForUpdates().catch(e => log('auto-update check: ' + e.message));
       }, 4 * 60 * 60 * 1000);
     } catch (e) {

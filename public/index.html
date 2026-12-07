@@ -156,6 +156,16 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
 .el-loading{display:flex;align-items:center;justify-content:center;height:80px;color:var(--t3);font-size:13px;gap:8px}
 .el-sentinel{display:flex;align-items:center;justify-content:center;padding:14px 0;gap:7px;color:var(--t3);font-size:11.5px}
 .el-sentinel .spinner{width:14px;height:14px;border-width:2px}
+.el-pager{margin-left:auto;display:flex;align-items:center;gap:2px;font-size:11.5px;color:var(--t2);font-family:var(--font-mono)}
+.el-pager.hidden{display:none}
+.el-pager .pg-range{padding:0 6px;white-space:nowrap}
+.pg-btn{width:24px;height:24px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--t2);cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:15px;line-height:1}
+.pg-btn:hover:not(:disabled){background:var(--p2);color:var(--t1)}
+.pg-btn:disabled{opacity:.35;cursor:default}
+.el-pagefoot{display:flex;align-items:center;justify-content:center;gap:10px;padding:14px 0 18px;font-size:12px;color:var(--t3)}
+.el-pagefoot button{padding:5px 14px;border-radius:6px;border:1px solid var(--bc);background:var(--p1);color:var(--t1);cursor:pointer;font-size:12px}
+.el-pagefoot button:disabled{opacity:.4;cursor:default}
+.el-pager + .el-refresh{margin-left:4px}
 
 /* ── Email Row ── */
 .er{display:flex;align-items:flex-start;gap:9px;padding:11px 12px;border-bottom:1px solid var(--p1);cursor:pointer;transition:background 80ms;position:relative;border-left:3px solid transparent}
@@ -870,6 +880,11 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
       <div class="el-title">
         <span id="el-title">Inbox</span>
         <span class="el-cnt hidden" id="el-cnt"></span>
+        <div class="el-pager hidden" id="el-pager">
+          <span class="pg-range" id="pg-range"></span>
+          <button class="pg-btn" id="pg-prev" title="Newer" aria-label="Newer">&#8249;</button>
+          <button class="pg-btn" id="pg-next" title="Older" aria-label="Older">&#8250;</button>
+        </div>
         <button class="el-refresh" id="el-refresh" title="Refresh" aria-label="Refresh">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M14 2.5v3.2h-3.2"/></svg>
         </button>
@@ -1644,6 +1659,26 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
             <div class="st-control" style="gap:8px">
               <button class="st-ok-btn" id="st-update-btn">Check Now</button>
               <button class="st-ok-btn" id="st-install-btn" style="display:none;background:var(--accent);color:var(--ab);border-color:var(--accent)">Restart &amp; Install</button>
+            </div>
+          </div>
+          <div class="st-row">
+            <div class="st-info">
+              <div class="st-label">Pause automatic updates</div>
+              <div class="st-desc">Stay on the version you have now. "Check Now" still works when you want the newest one.</div>
+            </div>
+            <div class="st-control">
+              <label class="st-toggle"><input type="checkbox" id="st-upd-pause"><div class="st-toggle-track"></div><div class="st-toggle-thumb"></div></label>
+            </div>
+          </div>
+          <div class="st-row" style="border-bottom:none">
+            <div class="st-info">
+              <div class="st-label">Install a previous version</div>
+              <div class="st-desc" id="st-ver-desc">Go back to an earlier release if a new one causes problems. Automatic updates are paused afterwards so it stays on that version.</div>
+              <div class="st-desc" id="st-ver-notes" style="margin-top:6px;white-space:pre-line;max-height:110px;overflow-y:auto;display:none"></div>
+            </div>
+            <div class="st-control" style="gap:8px">
+              <select id="st-ver-select" style="padding:5px 8px;border-radius:6px;border:1px solid var(--bc);background:var(--p1);color:var(--t1);font-size:12px;min-width:150px"><option value="">Loading…</option></select>
+              <button class="st-ok-btn" id="st-ver-install" disabled>Install</button>
             </div>
           </div>
         </div>
@@ -2633,10 +2668,49 @@ function relevanceSort(a, b) {
 // replaces it with the fresh one; a failed refresh keeps the saved list up.
 // manual=true (the Refresh button): keep the rows on screen, skip the saved-list
 // paint, take the server's list as the truth, and report failure in a toast.
+// ── Pages (Gmail-style "1–50 ‹ ›") ──
+// Each visited page is kept, so going back is instant and costs no API request.
+S.pageIdx = 0; S.pageTokens = [null]; S.pageCache = []; S._targetPage = 0;
+function renderPager() {
+  const pg = $('el-pager'); if (!pg) return;
+  const multi = S.folder !== 'allmail' && (S.nextPageToken || S.pageIdx > 0);
+  pg.classList.toggle('hidden', !multi);
+  if (!multi) return;
+  const offset = S.pageCache.slice(0, S.pageIdx).reduce((n, p) => n + (p ? p.length : 0), 0);
+  const n = (S.emails || []).length;
+  $('pg-range').textContent = n ? `${offset + 1}–${offset + n}` : '0';
+  $('pg-prev').disabled = !(S.pageIdx > 0) || _loadingMore;
+  $('pg-next').disabled = !S.nextPageToken || _loadingMore;
+}
+async function goPage(delta) {
+  const target = (S.pageIdx || 0) + delta;
+  if (target < 0 || _loadingMore) return;
+  if (delta > 0 && !S.pageTokens[target]) return;
+  S.pageCache[S.pageIdx] = S.emails;           // keep local changes (read, deleted) on this page
+  const cached = S.pageCache[target];
+  if (cached) {
+    S.pageIdx = target;
+    S.emails = cached;
+    S.nextPageToken = S.pageTokens[target + 1] || null;
+    renderList(); updateDigest();
+    $('email-list').scrollTop = 0;
+    return;
+  }
+  S._targetPage = target;
+  $('pg-range').textContent = 'Loading…';
+  $('pg-prev').disabled = $('pg-next').disabled = true;
+  await loadEmails(true);
+  renderPager();
+}
+$('pg-prev').onclick = () => goPage(-1);
+$('pg-next').onclick = () => goPage(1);
+
 let _listGen = 0;
 let _listCtl = null;   // the in-flight list request; a newer view aborts it
 async function loadEmails(append=false, silent=false, _retry=0, { manual = false } = {}) {
-  if (append && _loadingMore) return;   // prevent double-fire from IntersectionObserver
+  if (append && _loadingMore) return;   // prevent double-fire
+  // Background refreshes only touch page 1 — never pull the reader off an older page.
+  if (silent && !append && (S.pageIdx || 0) > 0) return;
   const gen = append ? _listGen : ++_listGen;
   const cacheKey = append ? null : listCacheKey();
   const acctId = S.activeAcctId;
@@ -2671,7 +2745,8 @@ async function loadEmails(append=false, silent=false, _retry=0, { manual = false
     // Name the mailbox explicitly rather than relying on the server's "active"
     // account, which switchAccount updates in parallel with this request.
     if (acctId) p.set('accountId', acctId);
-    if (append && S.nextPageToken) p.set('pageToken', S.nextPageToken);
+    // "append" = load page S._targetPage, using the token Gmail/Outlook/IMAP gave for it.
+    if (append && S.pageTokens[S._targetPage]) p.set('pageToken', S.pageTokens[S._targetPage]);
     const ctrl = new AbortController();
     if (!append) _listCtl = ctrl;
     const tid = setTimeout(() => ctrl.abort(), 45000);
@@ -2684,11 +2759,17 @@ async function loadEmails(append=false, silent=false, _retry=0, { manual = false
     // on it target that mailbox even after the user has switched away.
     if (acctId) (data.emails || []).forEach(e => { if (!e._accountId) e._accountId = acctId; });
     if (append) {
-      // Dedupe by thread id: messages.list pagination can split one thread across page
-      // boundaries, so the same thread can arrive on two consecutive pages.
-      const seen = new Set(S.emails.map(e => e.id));
-      S.emails = [...S.emails, ...(data.emails||[]).filter(e => !seen.has(e.id))];
+      // A page replaces the list. Drop threads already shown on the previous page —
+      // messages.list pagination can split one thread across a page boundary.
+      const prev = new Set((S.pageCache[S._targetPage - 1] || []).map(e => e.id));
+      S.emails = (data.emails || []).filter(e => !prev.has(e.id));
+      S.pageIdx = S._targetPage;
+      S.pageTokens[S.pageIdx + 1] = data.nextPageToken || null;
+      $('email-list').scrollTop = 0;
     } else {
+      S.pageIdx = 0;
+      S.pageTokens = [null, data.nextPageToken || null];
+      S.pageCache = [];
       const incoming = data.emails || [];
       if (silent && S.emails.length) {
         // Silent poll reload: preserve local read/unread changes and local deletions.
@@ -2718,6 +2799,7 @@ async function loadEmails(append=false, silent=false, _retry=0, { manual = false
     }
     S.emails.sort(relevanceSort);
     S.nextPageToken = data.nextPageToken;
+    S.pageCache[S.pageIdx] = S.emails;
     renderList();
     updateDigest();
     if (!append) {
@@ -2911,21 +2993,11 @@ function renderList() {
     html = '<div class="el-note"><span>&#9432;</span> No priority mail — showing all '
       + visible.length + ' message' + (visible.length === 1 ? '' : 's') + '</div>' + html;
   }
-  if (S.nextPageToken) {
-    html += '<div class="el-sentinel" id="el-sentinel"><div class="spinner"></div> Loading older…</div>';
+  if (S.nextPageToken || (S.pageIdx || 0) > 0) {
+    html += `<div class="el-pagefoot"><button onclick="goPage(-1)" ${S.pageIdx > 0 ? '' : 'disabled'}>&#8249; Newer</button><span>Page ${(S.pageIdx || 0) + 1}</span><button onclick="goPage(1)" ${S.nextPageToken ? '' : 'disabled'}>Older &#8250;</button></div>`;
   }
   el.innerHTML = html;
-  // Attach IntersectionObserver to auto-load on scroll
-  if (S.nextPageToken) {
-    const sentinel = document.getElementById('el-sentinel');
-    if (sentinel) {
-      if (_scrollObserver) _scrollObserver.disconnect();
-      _scrollObserver = new IntersectionObserver(entries => {
-        if (entries[0].isIntersecting && !_loadingMore) loadEmails(true);
-      }, { root: el, threshold: 0.1 });
-      _scrollObserver.observe(sentinel);
-    }
-  }
+  renderPager();
   // Show/hide contextual buttons (defined later in script, safe to call after all features load)
   try { updateFolderButtons(); } catch {}
 }
@@ -4888,6 +4960,7 @@ async function loadAllMail() {
   S.folder = 'allmail'; S.folderQ = 'in:anywhere -in:spam -in:trash';
   S.activeEmail = null; S.activeThread = null;
   S.emails = []; S.nextPageToken = null;
+  S.pageIdx = 0; S.pageTokens = [null]; S.pageCache = [];
   showEmpty();
   $('el-title').textContent = 'All Mail';
   $('email-list').innerHTML = '<div class="el-loading"><div class="spinner"></div> Loading all accounts…</div>';
@@ -5969,6 +6042,55 @@ $('compose-btn').onclick = () => openCompose();
     };
 
     installBtn.onclick = () => window.electronAPI.installUpdate();
+
+    // ── Pause updates / install a previous version ──
+    const pauseEl = document.getElementById('st-upd-pause');
+    const verSel  = document.getElementById('st-ver-select');
+    const verBtn  = document.getElementById('st-ver-install');
+    const verNotes = document.getElementById('st-ver-notes');
+    const verCmp = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number);
+      for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+    // Releases before this one don't know about "pause" and would update themselves again.
+    const PAUSE_SINCE = '1.1.36';
+    let versions = [], current = '';
+    if (window.electronAPI.getUpdatePrefs) {
+      window.electronAPI.getUpdatePrefs().then(p => { pauseEl.checked = !!p.paused; current = p.current || ''; }).catch(() => {});
+      pauseEl.onchange = async () => {
+        await window.electronAPI.setUpdatesPaused(pauseEl.checked);
+        showToast(pauseEl.checked ? 'Automatic updates paused.' : 'Automatic updates on — checking now.');
+      };
+      let loaded = false;
+      async function loadVersions() {
+        if (loaded) return; loaded = true;
+        const r = await window.electronAPI.listVersions().catch(e => ({ error: e.message }));
+        if (r.error) { verSel.innerHTML = '<option value="">Unavailable</option>'; document.getElementById('st-ver-desc').textContent = r.error; loaded = false; return; }
+        versions = r.versions || []; current = r.current || current;
+        verSel.innerHTML = '<option value="">Choose a version…</option>' + versions.map(v =>
+          `<option value="${esc(v.version)}"${v.version === current ? ' disabled' : ''}>v${esc(v.version)}${v.version === current ? ' (current)' : ''} · ${esc(new Date(v.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }))}</option>`).join('');
+      }
+      verSel.onchange = () => {
+        const v = versions.find(x => x.version === verSel.value);
+        verBtn.disabled = !v;
+        verNotes.style.display = v?.notes ? '' : 'none';
+        verNotes.textContent = v?.notes || '';
+      };
+      verBtn.onclick = async () => {
+        const v = verSel.value; if (!v) return;
+        const older = current && verCmp(v, current) < 0;
+        let msg = `Install Mailmind v${v}?\n\nIt downloads now; you'll then be asked to restart. Your mailboxes, settings and saved emails are kept.\nAutomatic updates will be paused so it stays on v${v}.`;
+        if (older && verCmp(v, PAUSE_SINCE) < 0)
+          msg += `\n\nNote: v${v} is older than v${PAUSE_SINCE} and doesn't have the pause setting, so it will update itself to the newest version again after a while.`;
+        if (!confirm(msg)) return;
+        verBtn.disabled = true;
+        const r = await window.electronAPI.installVersion(v).catch(e => ({ error: e.message }));
+        if (r.error) { showToast(r.error, false); verBtn.disabled = false; return; }
+        pauseEl.checked = true;
+        setUpdateStatus('Downloading v' + v + '…', false);
+      };
+      // Load the list the first time Settings is opened.
+      document.getElementById('settings-open-btn').addEventListener('click', loadVersions);
+      verSel.addEventListener('focus', loadVersions);
+    }
   }
 
   // Expose to global scope so the keydown handler (outside this IIFE) can call them
