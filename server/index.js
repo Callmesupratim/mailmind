@@ -25,7 +25,26 @@ process.env.SESSION_SECRET  = _secret;
 const app = express();
 // 25mb: AI analysis sends full thread HTML, and compose/reply send base64 attachments.
 // Default 100kb caused 413 errors (returned as HTML → "Unexpected token '<'" in frontend).
+// Desktop app: only answer requests addressed to this computer. A web page whose
+// domain is re-pointed at 127.0.0.1 ("DNS rebinding") would otherwise be treated
+// as Mailmind itself and could read and send mail.
+if (process.env.MAILMIND_DESKTOP === "1") {
+  app.use((req, res, next) => {
+    if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host || "")) return next();
+    res.status(403).send("Forbidden");
+  });
+}
 app.use(express.json({ limit: "25mb" }));
+// Anything that changes something must come from Mailmind's own page. Email bodies
+// load images and links from this same address, so a message containing e.g.
+// <img src="/auth/logout"> must not be able to act on the user's behalf. Only
+// script can set a custom header, and the email frame runs no script.
+app.use((req, res, next) => {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
+  if (req.path === "/api/telemetry/ping") return next();       // other installs report here
+  if (req.get("x-mailmind") === "1") return next();
+  res.status(403).json({ error: "Request blocked — please reload Mailmind." });
+});
 app.use(express.static(path.join(__dirname, "../public")));
 app.use(
   session({
@@ -1285,7 +1304,7 @@ app.get("/auth/yahoo/callback", async (req, res) => {
 });
 
 // Sign out = remove the active account; others (if any) remain.
-app.get("/auth/logout", (req, res) => {
+app.post("/auth/logout", (req, res) => {
   const active = store.getActiveAccount();
   if (active) store.removeAccount(active.id);
   res.json({ ok: true, remaining: store.listAccounts().length });
@@ -2215,7 +2234,11 @@ app.post("/api/empty-trash", withAuth, async (req, res) => {
       const result = await imap.emptyTrash(req.account.secret);
       return res.json({ ok: true, ...result });
     }
-    // Gmail: list + batchDelete (may need multiple rounds)
+    // Gmail: permanent deletion needs full-mailbox access, which Mailmind doesn't ask
+    // for (Gmail empties the Bin by itself after 30 days).
+    if (req.account.type === "gmail") {
+      return res.status(400).json({ error: "Gmail doesn't allow Mailmind to permanently delete mail. Gmail empties the Bin automatically after 30 days, or you can empty it now at mail.google.com." });
+    }
     let total = 0, pageToken;
     do {
       const result = await req.gmail.users.messages.list({

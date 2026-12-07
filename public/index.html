@@ -1860,6 +1860,22 @@ body{font-family:var(--font-sans);background:var(--ab);color:var(--t1);height:10
 </div>
 
 <script>
+// Every request to Mailmind's own server carries this header; the server refuses
+// changes without it (stops emails from triggering actions through image links).
+(function () {
+  const _f = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    let own = false;
+    try { own = new URL(url, location.href).origin === location.origin; } catch {}
+    if (!own) return _f(input, init);
+    init = Object.assign({}, init);
+    const h = new Headers(init.headers || (typeof input !== 'string' && input.headers) || {});
+    h.set('X-Mailmind', '1');
+    init.headers = h;
+    return _f(input, init);
+  };
+})();
 /* ═══════════════════════════════════════════════════════
    MAILMIND — redesigned UI
    ═══════════════════════════════════════════════════════ */
@@ -4841,7 +4857,7 @@ $('add-modal').onclick = e => { if (e.target === $('add-modal')) $('add-modal').
 
 // ── Sign out ───────────────────────────────────────────────────────────────────
 $('signout-btn').onclick = async () => {
-  await fetch('/auth/logout').catch(()=>{});
+  await fetch('/auth/logout', { method: 'POST' }).catch(()=>{});
   listCachePrune();
   _threadCache.clear();
   S.accounts = []; S.emails = []; S.activeEmail = null; S.activeThread = null;
@@ -4972,10 +4988,30 @@ async function markReadToggle(emailId, setRead) {
   const convId = email.conversationId || emailId;
   email.unread = !setRead;
   renderList(); updateDigest();
-  await fetch(`/api/threads/${encodeURIComponent(convId)}/read`, {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ read: setRead, folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-  }).catch(() => {});
+  const ok = await threadAction(email, convId, 'read', { read: setRead });
+  if (!ok.ok) { email.unread = setRead; renderList(); updateDigest(); showToast('Could not update — ' + ok.error, false); }
+}
+
+// POST a thread action; resolves { ok, error } instead of throwing.
+async function threadAction(email, convId, action, extra = {}) {
+  try {
+    const r = await fetch(`/api/threads/${encodeURIComponent(convId)}/${action}`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ ...extra, folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
+    });
+    if (r.ok) return { ok: true };
+    const j = await r.json().catch(() => ({}));
+    return { ok: false, error: j.rateLimited ? 'Gmail is limiting requests, try again in a minute' : (j.error || 'server error ' + r.status) };
+  } catch (e) { return { ok: false, error: 'no connection' }; }
+}
+// Put removed rows back (in date order) after a failed delete/archive.
+function restoreEmails(list) {
+  if (!list.length) return;
+  list.forEach(e => S._trashedIds?.delete(e.conversationId || e.id));
+  const have = new Set(S.emails.map(e => e.id));
+  S.emails.push(...list.filter(e => !have.has(e.id)));
+  S.emails.sort((a, b) => (b._sortTs || Date.parse(b.date) || 0) - (a._sortTs || Date.parse(a.date) || 0));
+  renderList(); updateDigest();
 }
 
 async function trashEmail(emailId) {
@@ -4987,11 +5023,9 @@ async function trashEmail(emailId) {
   S.emails = S.emails.filter(e => (e.conversationId || e.id) !== convId);
   if (S.activeEmail && (S.activeEmail.conversationId || S.activeEmail.id) === convId) { S.activeEmail = null; showEmpty(); }
   renderList(); updateDigest();
-  await fetch(`/api/threads/${encodeURIComponent(convId)}/trash`, {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-  }).catch(() => {});
-  showToast('Deleted.');
+  const ok = await threadAction(email, convId, 'trash');
+  if (ok.ok) showToast('Deleted.');
+  else { restoreEmails([email]); showToast('Not deleted — ' + ok.error, false); }
 }
 
 async function starEmail(emailId) {
@@ -5001,10 +5035,8 @@ async function starEmail(emailId) {
   email.starred = star;
   const convId = email.conversationId || emailId;
   renderList(); updateDigest();
-  await fetch(`/api/threads/${encodeURIComponent(convId)}/star`, {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ star, folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-  }).catch(() => {});
+  const ok = await threadAction(email, convId, 'star', { star });
+  if (!ok.ok) { email.starred = !star; renderList(); updateDigest(); showToast('Could not update — ' + ok.error, false); }
 }
 
 // ── All Mail (cross-account inbox) ───────────────────────────────────────────
@@ -6415,10 +6447,11 @@ $('el-mark-read-btn').onclick = async () => {
   try {
     const q = buildQ();
     const folder = S.activeEmail?._imapFolder || 'INBOX';
-    await fetch('/api/mark-all-read', {
+    const r = await fetch('/api/mark-all-read', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ q, folder }),
+      body: JSON.stringify({ q, folder, ...(S.activeAcctId ? { accountId: S.activeAcctId } : {}) }),
     });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.rateLimited ? 'Gmail is limiting requests, try again in a minute' : (j.error || 'server error ' + r.status)); }
     // Update local state
     S.emails.forEach(e => { e.unread = false; });
     renderList(); updateDigest();
@@ -6434,7 +6467,9 @@ $('el-empty-bin-btn').onclick = async () => {
   btn.textContent = '…';
   btn.disabled = true;
   try {
-    await fetch('/api/empty-trash', { method: 'POST' });
+    const r = await fetch('/api/empty-trash', { method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(S.activeAcctId ? { accountId: S.activeAcctId } : {}) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'server error ' + r.status); }
     S.emails = []; renderList(); updateDigest();
     showToast('Bin emptied.');
   } catch(e) { showToast('Failed: ' + e.message, false); }
@@ -6445,7 +6480,8 @@ $('el-empty-bin-btn').onclick = async () => {
 function updateFolderButtons() {
   const inBin    = S.folder === 'bin';
   const hasUnread = S.emails.some(e => e.unread);
-  $('el-empty-bin-btn').classList.toggle('hidden', !inBin);
+  const acctType = ((S.accounts || []).find(a => a.id === S.activeAcctId) || {}).type;
+  $('el-empty-bin-btn').classList.toggle('hidden', !inBin || acctType === 'gmail');
   $('el-mark-read-btn').classList.toggle('hidden', inBin || !hasUnread);
 }
 
@@ -6536,15 +6572,14 @@ async function bulkMarkRead(read) {
   clearSelection();          // clear BEFORE renderList so rows draw without selected class
   renderList(); updateDigest();
   showToast(read ? 'Marked as read' : 'Marked as unread');
+  let failed = 0, err = '';
   for (const id of ids) {
     const email = S.emails.find(e => e.id === id);
     if (!email) continue;
-    const convId = email.conversationId || id;
-    await fetch(`/api/threads/${encodeURIComponent(convId)}/read`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ read, folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-    }).catch(() => {});
+    const ok = await threadAction(email, email.conversationId || id, 'read', { read });
+    if (!ok.ok) { failed++; err = ok.error; email.unread = read; }
   }
+  if (failed) { renderList(); updateDigest(); showToast(failed + ' not updated — ' + err, false); }
 }
 
 // ── Bulk: archive ─────────────────────────────────────────────────────────────
@@ -6556,13 +6591,12 @@ async function bulkArchive() {
   if (ids.includes(S.activeEmail?.id)) { S.activeEmail = null; showEmpty(); }
   renderList(); updateDigest();
   showToast(ids.length + ' archived');
+  const failed = []; let err = '';
   for (const { id, email } of toProcess) {
-    const convId = email.conversationId || id;
-    await fetch(`/api/threads/${encodeURIComponent(convId)}/archive`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-    }).catch(() => {});
+    const ok = await threadAction(email, email.conversationId || id, 'archive');
+    if (!ok.ok) { failed.push(email); err = ok.error; }
   }
+  if (failed.length) { restoreEmails(failed); showToast(failed.length + ' not archived — ' + err, false); }
 }
 
 // ── Bulk: delete ──────────────────────────────────────────────────────────────
@@ -6574,13 +6608,12 @@ async function bulkTrash() {
   if (ids.includes(S.activeEmail?.id)) { S.activeEmail = null; showEmpty(); }
   renderList(); updateDigest();
   showToast(ids.length + ' deleted');
+  const failed = []; let err = '';
   for (const { id, email } of toProcess) {
-    const convId = email.conversationId || id;
-    await fetch(`/api/threads/${encodeURIComponent(convId)}/trash`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-    }).catch(() => {});
+    const ok = await threadAction(email, email.conversationId || id, 'trash');
+    if (!ok.ok) { failed.push(email); err = ok.error; }
   }
+  if (failed.length) { restoreEmails(failed); showToast(failed.length + ' not deleted — ' + err, false); }
 }
 
 // ══ RIGHT-CLICK CONTEXT MENU ══════════════════════════════════════════════════
@@ -6637,10 +6670,9 @@ function ctxAction(action) {
     if (S.activeEmail?.id === id) { S.activeEmail = null; showEmpty(); }
     renderList(); updateDigest();
     showToast('Archived');
-    fetch(`/api/threads/${encodeURIComponent(convId)}/archive`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ folder: email._imapFolder || 'INBOX', ...(email._accountId ? { accountId: email._accountId } : {}) }),
-    }).catch(() => {});
+    threadAction(email, convId, 'archive').then(ok => {
+      if (!ok.ok) { restoreEmails([email]); showToast('Not archived — ' + ok.error, false); }
+    });
   } else if (action === 'delete') {
     trashEmail(id);
   }

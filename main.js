@@ -501,6 +501,7 @@ app.whenReady().then(async () => {
         DB_PATH: dbPath,
         MAILMIND_SECRET: machineSecret,
         SESSION_SECRET: machineSecret,
+        MAILMIND_DESKTOP: '1',
       },
       cwd: appDir,
     });
